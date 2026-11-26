@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ================= CONFIGURATION =================
-# Update DRIVE_MOUNT if your Seagate drive mounts under a different label
+# Keep double quotes around the path and do NOT use backslashes for spaces
 DRIVE_MOUNT="/run/media/${USER}/Backup Plus"
 DEST_DIR="${DRIVE_MOUNT}/fedora-3520/hajek/"
 SOURCE_DIR="${HOME}/"
@@ -22,18 +22,19 @@ EXCLUDES=(
 )
 # =================================================
 
-DRY_RUN=""
-DELETE_FLAG=""
+RSYNC_OPTS=()
+DRY_RUN=false
 
 # Parse optional CLI flags
 for arg in "$@"; do
     case "$arg" in
         --dry-run|-n)
-            DRY_RUN="--dry-run"
+            DRY_RUN=true
+            RSYNC_OPTS+=("--dry-run")
             echo ">>> DRY RUN MODE ENABLED (no files will be modified) <<<"
             ;;
         --delete)
-            DELETE_FLAG="--delete"
+            RSYNC_OPTS+=("--delete")
             echo ">>> DELETE MODE ENABLED (removed local files will be purged from backup) <<<"
             ;;
         --help|-h)
@@ -60,11 +61,10 @@ mkdir -p "$DEST_DIR"
 mkdir -p "$(dirname "$LOG_FILE")"
 
 # 3. Dump Linux permissions & ACLs before syncing to NTFS
-if [[ -z "$DRY_RUN" ]]; then
+if [[ "$DRY_RUN" == false ]]; then
     echo "Saving Linux file permissions and ACLs to ${ACL_BACKUP_FILE}..."
-    # -p (absolute/relative paths as given), -R (recursive), -s (skip files with only base entries)
-    # Note: Omitting -s saves EVERY file's +x executable bit, which is essential for NTFS backups
-    getfacl -R "$SOURCE_DIR" 2>/dev/null | gzip > "$ACL_BACKUP_FILE"
+    # '|| true' ensures a broken symlink or unreadable file won't abort the backup via pipefail
+    getfacl -R "$SOURCE_DIR" 2>/dev/null | gzip > "$ACL_BACKUP_FILE" || true
 else
     echo ">>> DRY RUN: Skipping ACL permissions dump <<<"
 fi
@@ -87,8 +87,7 @@ rsync -rltDv \
     --info=progress2 \
     --human-readable \
     --log-file="$LOG_FILE" \
-    $DRY_RUN \
-    $DELETE_FLAG \
+    "${RSYNC_OPTS[@]}" \
     "${EXCLUDE_ARGS[@]}" \
     "$SOURCE_DIR" \
     "$DEST_DIR"
