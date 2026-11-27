@@ -24,6 +24,7 @@ EXCLUDES=(
 
 RSYNC_OPTS=()
 DRY_RUN=false
+STRICT_MODE=false
 
 # Parse optional CLI flags
 for arg in "$@"; do
@@ -37,13 +38,17 @@ for arg in "$@"; do
             RSYNC_OPTS+=("--delete")
             echo ">>> DELETE MODE ENABLED (removed local files will be purged from backup) <<<"
             ;;
+        --strict)
+            STRICT_MODE=true
+            echo ">>> STRICT MODE ENABLED (will abort if NTFS-illegal filenames are found) <<<"
+            ;;
         --help|-h)
-            echo "Usage: $(basename "$0") [--dry-run|-n] [--delete]"
+            echo "Usage: $(basename "$0") [--dry-run|-n] [--delete] [--strict]"
             exit 0
             ;;
         *)
             echo "Unknown option: $arg"
-            echo "Usage: $(basename "$0") [--dry-run|-n] [--delete]"
+            echo "Usage: $(basename "$0") [--dry-run|-n] [--delete] [--strict]"
             exit 1
             ;;
     esac
@@ -60,7 +65,42 @@ fi
 mkdir -p "$DEST_DIR"
 mkdir -p "$(dirname "$LOG_FILE")"
 
-# 3. Dump Linux permissions & ACLs before syncing to NTFS
+# 3. Pre-flight check for NTFS-illegal characters in filenames
+echo "Scanning for NTFS-incompatible filenames in ${SOURCE_DIR}..."
+FIND_PRUNE_ARGS=()
+for item in "${EXCLUDES[@]}"; do
+    # Strip trailing slash for find -path matching
+    clean_item="${item%/}"
+    FIND_PRUNE_ARGS+=(-path "${HOME}/${clean_item}" -prune -o)
+done
+
+# Find files/folders containing : * ? " < > | \ or ending in a space or period
+BAD_FILES=$(find "$HOME" "${FIND_PRUNE_ARGS[@]}" \
+    \( -name '*[:*?"<>|\\]*' -o -name '* ' -o -name '*.' \) \
+    -not -path "$HOME" \
+    -print 2>/dev/null || true)
+
+if [[ -n "$BAD_FILES" ]]; then
+    BAD_COUNT=$(printf '%s\n' "$BAD_FILES" | wc -l)
+    echo ""
+    echo "WARNING: Found ${BAD_COUNT} item(s) with NTFS-illegal characters (:, *, ?, \", <, >, |, \\) or trailing spaces/dots:"
+    echo "-------------------------------------------------------------------"
+    printf '%s\n' "$BAD_FILES"
+    echo "-------------------------------------------------------------------"
+
+    if [[ "$STRICT_MODE" == true ]]; then
+        echo "ERROR: Aborting backup because --strict was specified."
+        echo "Rename or add the items above to EXCLUDES, then re-run."
+        exit 2
+    fi
+
+    echo "Note: rsync will skip these items unless they are renamed or added to EXCLUDES."
+    echo ""
+else
+    echo "Pre-flight check passed: No NTFS-illegal filenames found."
+fi
+
+# 4. Dump Linux permissions & ACLs before syncing to NTFS
 if [[ "$DRY_RUN" == false ]]; then
     echo "Saving Linux file permissions and ACLs to ${ACL_BACKUP_FILE}..."
     # '|| true' ensures a broken symlink or unreadable file won't abort the backup via pipefail
@@ -69,16 +109,23 @@ else
     echo ">>> DRY RUN: Skipping ACL permissions dump <<<"
 fi
 
-# 4. Build rsync exclude arguments
+# 5. Build rsync exclude arguments
 EXCLUDE_ARGS=()
 for item in "${EXCLUDES[@]}"; do
     EXCLUDE_ARGS+=("--exclude=${item}")
 done
 
+# Record the current line count of the log file so we only parse errors from THIS run
+LOG_START_LINE=0
+if [[ -f "$LOG_FILE" ]]; then
+    LOG_START_LINE=$(wc -l < "$LOG_FILE")
+fi
+
 echo "Starting backup of ${SOURCE_DIR} -> ${DEST_DIR}"
 echo "Logging output to ${LOG_FILE}"
 
-# 5. Run rsync with NTFS-safe flags
+# 6. Run rsync and safely capture its exit code without triggering 'set -e'
+RSYNC_EXIT=0
 rsync -rltDv \
     --modify-window=1 \
     --no-perms \
@@ -90,7 +137,27 @@ rsync -rltDv \
     "${RSYNC_OPTS[@]}" \
     "${EXCLUDE_ARGS[@]}" \
     "$SOURCE_DIR" \
-    "$DEST_DIR"
+    "$DEST_DIR" || RSYNC_EXIT=$?
 
-echo "Backup completed successfully at $(date)."
+# 7. Evaluate rsync exit status and report skipped NTFS-incompatible files
+echo ""
+case "$RSYNC_EXIT" in
+    0)
+        echo "Backup completed cleanly at $(date) with 0 errors."
+        ;;
+    23|24)
+        echo "WARNING: Backup finished at $(date) with partial transfer warnings (exit code ${RSYNC_EXIT})."
+        echo "This usually means a few files had NTFS-illegal characters (like ':', '?', '*') or vanished during transfer."
+        echo "--- Skipped / Problematic Files in This Run ---"
+        tail -n +"$((LOG_START_LINE + 1))" "$LOG_FILE" \
 
+            | grep -E "rsync: (mkstemp|recv_generator|send_files|stat|opendir)|failed:" \
+            || echo "(Check ${LOG_FILE} for exact warning lines.)"
+        echo "-----------------------------------------------"
+        ;;
+    *)
+        echo "ERROR: Backup failed with rsync exit code ${RSYNC_EXIT} at $(date)."
+        echo "Check ${LOG_FILE} for details."
+        exit "$RSYNC_EXIT"
+        ;;
+esac
